@@ -1,0 +1,146 @@
+name: WindowsThis Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:        { description: "Build row UUID",   required: true }
+      user_id:         { description: "User UUID",        required: true }
+      repo_url:        { description: "GitHub repo URL",  required: true }
+      branch:          { description: "Branch",           required: false, default: "main" }
+      callback_url:    { description: "Webhook URL",      required: true }
+      callback_secret: { description: "HMAC secret",      required: true }
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Clone target repo
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "${{ inputs.branch }}" "${{ inputs.repo_url }}" target
+          cd target && git rev-parse --short HEAD > ../commit.txt
+
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with: { workspaces: "target/src-tauri -> target" }
+
+      - name: Install frontend deps
+        working-directory: target
+        shell: bash
+        run: |
+          if [ -f bun.lockb ]; then
+            npm i -g bun && bun install
+          elif [ -f pnpm-lock.yaml ]; then
+            npm i -g pnpm && pnpm install
+          else
+            npm ci || npm install
+          fi
+
+      - name: Tauri build
+        working-directory: target
+        shell: bash
+        run: |
+          if [ ! -d src-tauri ]; then
+            echo "::error::This repo is not Tauri-ready (no src-tauri/ directory). Phase B will add auto-generation."
+            exit 1
+          fi
+          npx --yes @tauri-apps/cli build
+
+      - name: Locate artifacts
+        id: find
+        shell: bash
+        run: |
+          EXE=$(find target/src-tauri/target/release/bundle -name "*.exe" | head -n 1)
+          MSI=$(find target/src-tauri/target/release/bundle -name "*.msi" | head -n 1)
+          echo "exe=$EXE" >> $GITHUB_OUTPUT
+          echo "msi=$MSI" >> $GITHUB_OUTPUT
+          echo "exe_size=$(du -h "$EXE" | cut -f1)" >> $GITHUB_OUTPUT
+          echo "msi_size=$(du -h "$MSI" | cut -f1)" >> $GITHUB_OUTPUT
+
+      - name: Get signed upload URLs and push artifacts
+        id: upload
+        shell: bash
+        env:
+          SECRET: ${{ inputs.callback_secret }}
+        run: |
+          set -euo pipefail
+
+          sign_and_put () {
+            local local_path="$1"
+            local filename
+            filename=$(basename "$local_path")
+            local body
+            body=$(jq -nc --arg b "${{ inputs.build_id }}" \
+                          --arg u "${{ inputs.user_id }}" \
+                          --arg f "$filename" \
+                          '{mode:"sign_upload", build_id:$b, user_id:$u, filename:$f}')
+            local sig
+            sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk '{print $2}')
+            local resp
+            resp=$(curl -sS -X POST "${{ inputs.callback_url }}" \
+              -H "content-type: application/json" \
+              -H "x-windowsthis-signature: $sig" \
+              --data "$body")
+            local url path
+            url=$(echo "$resp" | jq -r .signed_url)
+            path=$(echo "$resp" | jq -r .path)
+            curl -sS -X PUT --upload-file "$local_path" "$url" \
+              -H "content-type: application/octet-stream" >/dev/null
+            echo "$path"
+          }
+
+          EXE_PATH=$(sign_and_put "${{ steps.find.outputs.exe }}")
+          MSI_PATH=$(sign_and_put "${{ steps.find.outputs.msi }}")
+          echo "exe_path=$EXE_PATH" >> $GITHUB_OUTPUT
+          echo "msi_path=$MSI_PATH" >> $GITHUB_OUTPUT
+
+      - name: Report success
+        if: success()
+        shell: bash
+        env:
+          SECRET: ${{ inputs.callback_secret }}
+        run: |
+          BODY=$(jq -nc \
+            --arg b "${{ inputs.build_id }}" \
+            --arg u "${{ inputs.user_id }}" \
+            --arg ep "${{ steps.upload.outputs.exe_path }}" \
+            --arg mp "${{ steps.upload.outputs.msi_path }}" \
+            --arg es "${{ steps.find.outputs.exe_size }}" \
+            --arg ms "${{ steps.find.outputs.msi_size }}" \
+            --argjson r ${{ github.run_id }} \
+            '{mode:"complete", build_id:$b, user_id:$u, status:"success",
+              github_run_id:$r,
+              artifact_exe_path:$ep, artifact_msi_path:$mp,
+              artifact_exe_size:$es, artifact_msi_size:$ms,
+              logs:[{t:"ok", text:"Build succeeded"}]}')
+          SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk '{print $2}')
+          curl -sS -X POST "${{ inputs.callback_url }}" \
+            -H "content-type: application/json" \
+            -H "x-windowsthis-signature: $SIG" \
+            --data "$BODY"
+
+      - name: Report failure
+        if: failure()
+        shell: bash
+        env:
+          SECRET: ${{ inputs.callback_secret }}
+        run: |
+          BODY=$(jq -nc \
+            --arg b "${{ inputs.build_id }}" \
+            --arg u "${{ inputs.user_id }}" \
+            --argjson r ${{ github.run_id }} \
+            '{mode:"complete", build_id:$b, user_id:$u, status:"failed",
+              github_run_id:$r,
+              error_message:"See GitHub Actions logs",
+              logs:[{t:"err", text:"Build failed - see GitHub Actions run \($r)"}]}')
+          SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk '{print $2}')
+          curl -sS -X POST "${{ inputs.callback_url }}" \
+            -H "content-type: application/json" \
+            -H "x-windowsthis-signature: $SIG" \
+            --data "$BODY"
